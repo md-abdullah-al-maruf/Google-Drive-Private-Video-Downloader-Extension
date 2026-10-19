@@ -1,7 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Drive Private Video Downloader",
-  "version": "2.0",
+  "version": "3.0",
+  "minimum_chrome_version": "114",
   "description": "Download google drive private share video.",
   "icons": {
     "16": "icon.png",
@@ -14,16 +15,15 @@
   },
   "permissions": [
     "debugger",
-    "activeTab",
     "downloads",
     "storage",
-    "scripting"
+    "scripting",
+    "sidePanel"
   ],
   "host_permissions": [
-     "https://drive.google.com/*"
+    "https://drive.google.com/*"
   ],
   "action": {
-    "default_popup": "popup.html",
     "default_icon": {
       "16": "icon.png",
       "24": "icon.png",
@@ -35,7 +35,11 @@
       "512": "icon.png"
     }
   },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
   "background": {
-    "service_worker": "background.js"
+    "service_worker": "background.js",
+    "type": "module"
   }
 }
