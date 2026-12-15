@@ -676,6 +676,46 @@ function chunkedDownloadFn(url, videoTitle, requestId, options) {
         } catch (e) {}
     };
 
+    // Walk the top-level MP4 boxes and make sure none of them runs past the
+    // end of the data. Catches truncated downloads (e.g. a file that stops in
+    // the middle of 'moov') before they are saved as "completed".
+    const assertCompleteMp4 = async (blob) => {
+        const size = blob.size;
+        const readAt = async (off, len) =>
+            new DataView(await blob.slice(off, Math.min(size, off + len)).arrayBuffer());
+        const head = await readAt(0, 8);
+        if (head.byteLength < 8) throw new Error('Incomplete download: file is only ' + size + ' bytes');
+        const t0 = String.fromCharCode(head.getUint8(4), head.getUint8(5), head.getUint8(6), head.getUint8(7));
+        if (t0 !== 'ftyp' && t0 !== 'moov' && t0 !== 'mdat' && t0 !== 'free' && t0 !== 'skip') {
+            return; // not a plain MP4 layout we can check: don't block the save
+        }
+        let off = 0, sawMoov = false, sawMdat = false, boxes = 0;
+        while (off < size) {
+            if (size - off < 8) throw new Error('Incomplete download: stray ' + (size - off) + ' bytes at end');
+            const v = await readAt(off, 16);
+            let boxSize = v.getUint32(0);
+            const type = String.fromCharCode(v.getUint8(4), v.getUint8(5), v.getUint8(6), v.getUint8(7));
+            if (boxSize === 1) {
+                if (v.byteLength < 16) throw new Error('Incomplete download: truncated box header');
+                boxSize = v.getUint32(8) * 4294967296 + v.getUint32(12);
+            } else if (boxSize === 0) {
+                boxSize = size - off;
+            }
+            if (boxSize < 8) return; // unknown layout, don't block
+            if (off + boxSize > size) {
+                throw new Error('Incomplete download: \'' + type + '\' box needs ' + (off + boxSize) +
+                                ' bytes but only ' + size + ' were received. Please retry.');
+            }
+            if (type === 'moov') sawMoov = true;
+            if (type === 'mdat') sawMdat = true;
+            off += boxSize;
+            if (++boxes > 10000) return;
+        }
+        if (!sawMoov || !sawMdat) {
+            throw new Error('Incomplete download: missing ' + (!sawMoov ? 'moov' : 'mdat') + ' box (' + size + ' bytes). Please retry.');
+        }
+    };
+
     const triggerDownload = (blob) => {
         const downloadURL = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -987,6 +1027,7 @@ function chunkedDownloadFn(url, videoTitle, requestId, options) {
                 if (contentLength > 0 && blob.size < contentLength) {
                     throw new Error('Incomplete download: ' + blob.size + '/' + contentLength);
                 }
+                await assertCompleteMp4(blob);
                 triggerDownload(blob);
                 report('completed', blob.size, blob.size, 100, null);
                 cleanup();
@@ -1255,6 +1296,7 @@ function chunkedDownloadFn(url, videoTitle, requestId, options) {
             }
 
             const blob = new Blob(chunks.slice(0, count), { type: 'video/mp4' });
+            await assertCompleteMp4(blob);
             triggerDownload(blob);
             report('completed', blob.size, blob.size, 100, null);
             cleanup();
