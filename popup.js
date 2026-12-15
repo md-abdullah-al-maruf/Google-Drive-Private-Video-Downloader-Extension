@@ -248,12 +248,13 @@ document.addEventListener("DOMContentLoaded", () => {
 
         const percent = Math.max(0, Math.min(100, prog.percent || 0));
         progressFill.style.width = percent + '%';
-        pp.textContent = percent + '%';
+        const unknownTotal = (prog.status === 'downloading' || prog.status === 'paused') && !(prog.total > 0);
+        pp.textContent = unknownTotal ? '—' : percent + '%';
 
         const doneStr = formatBytes(prog.completed || 0);
         const totStr  = formatBytes(prog.total || 0);
         const sizeLabel = (!prog.total || prog.total === 0)
-            ? doneStr + ' / calculating...'
+            ? doneStr + ' (size unknown)'
             : doneStr + ' / ' + totStr;
         const extras = [];
         if (prog.status === 'downloading' && prog.speed > 0) extras.push(formatBytes(prog.speed) + '/s');

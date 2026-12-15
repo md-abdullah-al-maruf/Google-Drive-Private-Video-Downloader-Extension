@@ -1079,13 +1079,17 @@ function chunkedDownloadFn(url, videoTitle, requestId, options) {
             }
         };
 
-        const totalForUi = () => trueTotal || (isFinite(eofOffset) ? eofOffset : sizeHint) || 0;
+        let mp4Total = 0;           // estimated from the MP4 box layout (UI only)
+        // A hint smaller than what we've already received is obviously wrong.
+        const usableHint = () => (sizeHint > bytesDownloaded ? sizeHint : 0);
+        const totalForUi = () =>
+            trueTotal || (isFinite(eofOffset) ? eofOffset : 0) || (mp4Total > 0 ? mp4Total : 0) || usableHint() || 0;
 
         currentMode = 'parallel';
         currentConnections = sizeHint > 0
             ? Math.max(1, Math.min(CONCURRENCY, Math.ceil(sizeHint / CHUNK_SIZE) + 1))
             : CONCURRENCY;
-        report('downloading', 0, totalForUi(), 0, null);
+        report('downloading', 0, sizeHint || 0, 0, null);
 
         const chunks = [];
         const chunkLens = [];
@@ -1207,6 +1211,49 @@ function chunkedDownloadFn(url, videoTitle, requestId, options) {
             return null;
         }
 
+        // Read `len` bytes at `off` from the chunks downloaded so far, or null
+        // if they are not all present yet.
+        const readPrefix = (off, len) => {
+            const out = new Uint8Array(len);
+            let filled = 0;
+            while (filled < len) {
+                const abs = off + filled;
+                const ci = Math.floor(abs / CHUNK_SIZE);
+                const c = chunks[ci];
+                if (!c) return null;
+                const within = abs - ci * CHUNK_SIZE;
+                const take = Math.min(len - filled, chunkLens[ci] - within);
+                if (take <= 0) return null;
+                out.set(new Uint8Array(c, within, take), filled);
+                filled += take;
+            }
+            return new DataView(out.buffer);
+        };
+
+        // Walk top-level MP4 boxes (ftyp, moov, mdat, ...) to estimate the file
+        // size for the progress bar. The server's EOF stays authoritative.
+        let mp4ScanOff = 0;
+        const detectMp4Total = () => {
+            try {
+                for (let n = 0; n < 64; n++) {
+                    const v = readPrefix(mp4ScanOff, 16);
+                    if (!v) return;
+                    let sz = v.getUint32(0);
+                    const type = String.fromCharCode(v.getUint8(4), v.getUint8(5), v.getUint8(6), v.getUint8(7));
+                    if (!/^[\x20-\x7e]{4}$/.test(type)) { mp4Total = -1; return; }
+                    if (sz === 1) sz = v.getUint32(8) * 4294967296 + v.getUint32(12);
+                    else if (sz === 0) { mp4Total = -1; return; }
+                    if (sz < 8) { mp4Total = -1; return; }
+                    mp4ScanOff += sz;
+                    if (type === 'mdat') {
+                        // mdat is normally the last box; good enough for progress.
+                        mp4Total = mp4ScanOff;
+                        return;
+                    }
+                }
+            } catch (e) { mp4Total = -1; }
+        };
+
         // Fill chunk `index` completely, re-requesting the remainder after short
         // responses, until it is full or EOF is confirmed inside it.
         async function fetchChunk(index) {
@@ -1232,8 +1279,16 @@ function chunkedDownloadFn(url, videoTitle, requestId, options) {
             }
 
             if (pos === chunkStart) return; // chunk entirely past EOF
-            chunks[index] = parts.length === 1 ? parts[0] : new Blob(parts);
+            if (parts.length === 1) {
+                chunks[index] = parts[0];
+            } else {
+                const merged = new Uint8Array(pos - chunkStart);
+                let o = 0;
+                for (const p of parts) { merged.set(new Uint8Array(p), o); o += p.byteLength; }
+                chunks[index] = merged.buffer;
+            }
             chunkLens[index] = pos - chunkStart;
+            if (!mp4Total) detectMp4Total();
         }
 
         async function worker() {
