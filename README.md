@@ -14,6 +14,7 @@ Drive Private Video Downloader detects video streams from Google Drive videos an
 
 * **Private/Public Videos** – Works with videos you have access to.
 * **Progress Display** – Shows download progress and percentage.
+* **Parallel Download** – Splits the video into ranges and downloads them over multiple connections (4–48, selectable in the popup). Shows current speed.
 * **Pause / Resume / Cancel** – Easily control downloads.
 * **Quality Info** – Shows video quality such as `720p` or `1080p`.
 * **One-Click Download** – Download detected videos directly from the popup.
