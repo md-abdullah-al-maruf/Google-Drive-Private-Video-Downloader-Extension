@@ -947,7 +947,46 @@ function chunkedDownloadFn(url, videoTitle, requestId, options) {
                     }
                 }
 
+                // The connection may close before the whole file arrived:
+                // resume the remainder with Range requests instead of
+                // saving a truncated (unplayable) file.
+                while (contentLength > 0 && received < contentLength) {
+                    if (isCancelled) {
+                        report('cancelled', received, contentLength, 0, null);
+                        cleanup();
+                        return;
+                    }
+                    let got = 0;
+                    for (let ra = 1; ra <= MAX_RETRIES && !got; ra++) {
+                        try {
+                            const r = await rangeFetch(
+                                withCacheBuster(url, 'resume.' + received + '.' + ra), received, contentLength - 1);
+                            if (r.response.status !== 206) {
+                                discardBody(r.response, r.controller); r.done();
+                                if (ra < MAX_RETRIES) { await sleep(500 * ra); continue; }
+                                throw new Error('Connection closed at ' + received + '/' + contentLength +
+                                                ' bytes and the server refused to resume (HTTP ' + r.response.status + ')');
+                            }
+                            let buf;
+                            try { buf = await r.response.arrayBuffer(); } finally { r.done(); }
+                            if (buf.byteLength === 0) throw new Error('empty resume response');
+                            chunks.push(new Uint8Array(buf));
+                            received += buf.byteLength;
+                            got = buf.byteLength;
+                            report('downloading', received, contentLength,
+                                   Math.min(99, Math.floor((received / contentLength) * 100)), null);
+                        } catch (re) {
+                            if (isCancelled) break;
+                            if (ra >= MAX_RETRIES) throw re;
+                            await sleep(500 * ra);
+                        }
+                    }
+                }
+
                 const blob = new Blob(chunks, { type: 'video/mp4' });
+                if (contentLength > 0 && blob.size < contentLength) {
+                    throw new Error('Incomplete download: ' + blob.size + '/' + contentLength);
+                }
                 triggerDownload(blob);
                 report('completed', blob.size, blob.size, 100, null);
                 cleanup();
@@ -981,29 +1020,50 @@ function chunkedDownloadFn(url, videoTitle, requestId, options) {
     }
 
     // Returns 'rangeIgnored' if the caller should fall back to streaming.
-    async function chunkedDownload(totalSize) {
-        const sizeKnown = totalSize > 0;
-        // Index of the first chunk past the end of the file.
-        let endIndex = sizeKnown ? Math.ceil(totalSize / CHUNK_SIZE) : Infinity;
+    //
+    // sizeHint is used only for progress and for sizing the worker pool. The
+    // end of the file is decided solely by the server: a 416, an empty 206,
+    // or a Content-Range total. Short 206 responses are treated as "the
+    // server sent less than asked" and the remainder is requested again,
+    // never as end-of-file.
+    async function chunkedDownload(sizeHint) {
+        let trueTotal = 0;          // from Content-Range, if ever readable
+        let eofOffset = Infinity;   // byte offset where the file ends, once confirmed
+        let endIndex  = Infinity;   // first chunk index at/after EOF
+
+        const setEof = (offset) => {
+            if (offset < eofOffset) {
+                eofOffset = offset;
+                endIndex = Math.ceil(offset / CHUNK_SIZE);
+            }
+        };
+
+        const totalForUi = () => trueTotal || (isFinite(eofOffset) ? eofOffset : sizeHint) || 0;
 
         currentMode = 'parallel';
-        currentConnections = sizeKnown ? Math.min(CONCURRENCY, endIndex) : CONCURRENCY;
-        report('downloading', 0, totalSize, 0, null);
+        currentConnections = sizeHint > 0
+            ? Math.max(1, Math.min(CONCURRENCY, Math.ceil(sizeHint / CHUNK_SIZE) + 1))
+            : CONCURRENCY;
+        report('downloading', 0, totalForUi(), 0, null);
 
         const chunks = [];
+        const chunkLens = [];
         let nextIndex = 0;
         let bytesDownloaded = 0;
         let lastReportTime = 0;
         let rangeIgnored = false;
         let fatalError = null;
 
-        const reportProgress = (force) => {
+        const percentNow = () => {
+            const t = totalForUi();
+            return t > 0 ? Math.min(99, Math.floor((bytesDownloaded / t) * 100)) : 0;
+        };
+
+        const reportProgress = () => {
             const now = Date.now();
-            if (!force && now - lastReportTime < 250) return;
+            if (now - lastReportTime < 250) return;
             lastReportTime = now;
-            const percent = sizeKnown
-                ? Math.min(100, Math.round((bytesDownloaded / totalSize) * 100)) : 0;
-            report('downloading', bytesDownloaded, sizeKnown ? totalSize : 0, percent, null);
+            report('downloading', bytesDownloaded, totalForUi(), percentNow(), null);
         };
 
         const backoff = async (ms) => {
@@ -1014,64 +1074,59 @@ function chunkedDownloadFn(url, videoTitle, requestId, options) {
             }
         };
 
-        async function fetchChunk(index) {
-            const start = index * CHUNK_SIZE;
-            const end = sizeKnown
-                ? Math.min(start + CHUNK_SIZE - 1, totalSize - 1)
-                : start + CHUNK_SIZE - 1;
-            const expected = end - start + 1;
+        const stop = () => isCancelled || fatalError || rangeIgnored;
 
+        // Fetch [start, end] once. Returns {kind:'data', start, bytes} | {kind:'eof'} | null (stopped).
+        async function fetchRangeOnce(index, start, end) {
             for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-                if (isCancelled || fatalError || rangeIgnored) return;
-                if (index >= endIndex) return;
+                if (stop()) return null;
                 if (isPaused) {
                     await waitIfPaused();
-                    if (isCancelled) return;
+                    if (isCancelled) return null;
                 }
-
-                let response = null, controller = null;
                 try {
                     const r = await rangeFetch(
-                        withCacheBuster(url, index + '.' + attempt + '.' + Date.now()), start, end);
-                    response = r.response;
-                    controller = r.controller;
+                        withCacheBuster(url, index + '.' + start + '.' + attempt + '.' + Date.now()), start, end);
+                    const response = r.response;
 
                     if (response.status === 416) {
-                        // Requested past the end of the file (unknown-size mode).
-                        discardBody(response, controller);
-                        r.done();
-                        if (!sizeKnown) endIndex = Math.min(endIndex, index);
-                        return;
+                        discardBody(response, r.controller); r.done();
+                        const t = parseTotalFromContentRange(response);
+                        if (t > 0) trueTotal = t;
+                        return { kind: 'eof' };
                     }
                     if (isUrlExpired(response)) {
-                        discardBody(response, controller);
-                        r.done();
+                        discardBody(response, r.controller); r.done();
                         fatalError = new Error('Video URL has expired. Reload the Drive tab to recapture a fresh URL.');
-                        return;
+                        return null;
                     }
                     if (response.status === 200) {
-                        discardBody(response, controller);
-                        r.done();
+                        discardBody(response, r.controller); r.done();
                         rangeIgnored = true;
-                        return;
+                        return null;
                     }
                     if (response.status !== 206) {
                         const st = response.status;
-                        discardBody(response, controller);
-                        r.done();
-                        // Throttled / server busy: back off harder.
+                        discardBody(response, r.controller); r.done();
                         const wait = (st === 429 || st === 503) ? 1000 * attempt : 300 * attempt;
                         if (attempt < MAX_RETRIES) { await backoff(wait); continue; }
                         throw new Error('Chunk ' + (index + 1) + ' failed: HTTP ' + st);
                     }
 
-                    const declared = getContentLength(response);
-                    if (!sizeKnown) {
-                        const t = parseTotalFromContentRange(response);
-                        if (t > 0) {
-                            endIndex = Math.min(endIndex, Math.ceil(t / CHUNK_SIZE));
+                    // If Content-Range is readable, trust it for offsets and total.
+                    let respStart = start;
+                    const cr = response.headers.get('Content-Range');
+                    if (cr) {
+                        const m = cr.match(/bytes\s+(\d+)-(\d+)\/(\d+|\*)/i);
+                        if (m) {
+                            respStart = parseInt(m[1], 10);
+                            if (m[3] !== '*') {
+                                trueTotal = parseInt(m[3], 10);
+                                setEof(trueTotal);
+                            }
                         }
                     }
+                    const declared = getContentLength(response);
 
                     let data;
                     try {
@@ -1079,35 +1134,22 @@ function chunkedDownloadFn(url, videoTitle, requestId, options) {
                     } finally {
                         r.done();
                     }
-                    if (isCancelled) return;
+                    if (isCancelled) return null;
 
                     if (declared >= 0 && data.byteLength !== declared) {
-                        throw new Error('truncated chunk');
+                        throw new Error('truncated response');
                     }
-                    if (data.byteLength > expected) {
-                        data = data.slice(0, expected);
+                    if (respStart !== start) {
+                        throw new Error('unexpected range start ' + respStart + ' (wanted ' + start + ')');
                     }
-                    if (!sizeKnown && data.byteLength === 0) {
-                        endIndex = Math.min(endIndex, index);
-                        return;
-                    }
-                    if (data.byteLength < expected) {
-                        if (sizeKnown) {
-                            throw new Error('Chunk ' + (index + 1) + ' short read: ' + data.byteLength + '/' + expected);
-                        }
-                        // Unknown size: a complete-but-short chunk is the last one.
-                        endIndex = Math.min(endIndex, index + 1);
-                    }
-
-                    chunks[index] = data;
-                    bytesDownloaded += data.byteLength;
-                    reportProgress(false);
-                    return;
+                    if (data.byteLength === 0) return { kind: 'eof' };
+                    if (data.byteLength > end - start + 1) data = data.slice(0, end - start + 1);
+                    return { kind: 'data', bytes: data };
                 } catch (e) {
-                    if (isCancelled) return;
+                    if (isCancelled) return null;
                     if (isPaused) {
                         await waitIfPaused();
-                        if (isCancelled) return;
+                        if (isCancelled) return null;
                         attempt--;
                         continue;
                     }
@@ -1121,11 +1163,41 @@ function chunkedDownloadFn(url, videoTitle, requestId, options) {
                                     (e && e.message ? ' (' + e.message + ')' : ''));
                 }
             }
+            return null;
+        }
+
+        // Fill chunk `index` completely, re-requesting the remainder after short
+        // responses, until it is full or EOF is confirmed inside it.
+        async function fetchChunk(index) {
+            const chunkStart = index * CHUNK_SIZE;
+            const chunkEnd   = chunkStart + CHUNK_SIZE - 1;
+            const parts = [];
+            let pos = chunkStart;
+
+            while (pos <= chunkEnd) {
+                if (stop()) return;
+                if (pos >= eofOffset) break;
+                const end = Math.min(chunkEnd, isFinite(eofOffset) ? eofOffset - 1 : chunkEnd);
+                const res = await fetchRangeOnce(index, pos, end);
+                if (!res) return;
+                if (res.kind === 'eof') {
+                    setEof(pos);
+                    break;
+                }
+                parts.push(res.bytes);
+                pos += res.bytes.byteLength;
+                bytesDownloaded += res.bytes.byteLength;
+                reportProgress();
+            }
+
+            if (pos === chunkStart) return; // chunk entirely past EOF
+            chunks[index] = parts.length === 1 ? parts[0] : new Blob(parts);
+            chunkLens[index] = pos - chunkStart;
         }
 
         async function worker() {
             while (true) {
-                if (isCancelled || fatalError || rangeIgnored) return;
+                if (stop()) return;
                 if (isPaused) {
                     await waitIfPaused();
                     if (isCancelled) return;
@@ -1147,40 +1219,50 @@ function chunkedDownloadFn(url, videoTitle, requestId, options) {
             );
 
             if (isCancelled) {
-                report('cancelled', bytesDownloaded, totalSize,
-                       sizeKnown ? Math.round((bytesDownloaded / totalSize) * 100) : 0, null);
+                report('cancelled', bytesDownloaded, totalForUi(), percentNow(), null);
                 cleanup();
                 return;
             }
 
-            if (rangeIgnored && bytesDownloaded === 0) {
-                // Nothing written yet: retry as a single stream.
+            if (rangeIgnored) {
+                // Server answered a Range request with the whole file:
+                // start over as a single stream.
                 return 'rangeIgnored';
             }
-            if (rangeIgnored) {
-                throw new Error('Server stopped honouring Range requests. Please try again.');
-            }
             if (fatalError) throw fatalError;
+            if (!isFinite(eofOffset)) {
+                throw new Error('Could not determine the end of the file.');
+            }
 
-            const count = isFinite(endIndex) ? endIndex : chunks.length;
+            const count = endIndex;
+            let sum = 0;
             for (let i = 0; i < count; i++) {
                 if (!chunks[i]) throw new Error('Missing chunk ' + (i + 1));
+                const len = chunkLens[i];
+                if (i < count - 1 && len !== CHUNK_SIZE) {
+                    throw new Error('Chunk ' + (i + 1) + ' incomplete: ' + len + '/' + CHUNK_SIZE);
+                }
+                sum += len;
             }
-            const blob = new Blob(chunks.slice(0, count), { type: 'video/mp4' });
-            if (sizeKnown && blob.size !== totalSize) {
-                throw new Error('Final size mismatch: ' + blob.size + '/' + totalSize);
+            if (sum !== eofOffset) {
+                throw new Error('Final size mismatch: ' + sum + '/' + eofOffset);
+            }
+            if (trueTotal && sum !== trueTotal) {
+                throw new Error('Final size mismatch: ' + sum + '/' + trueTotal);
+            }
+            if (sizeHint && sum !== sizeHint) {
+                try { console.warn('[DriveDL] size hint ' + sizeHint + ' differed from actual ' + sum); } catch (e) {}
             }
 
+            const blob = new Blob(chunks.slice(0, count), { type: 'video/mp4' });
             triggerDownload(blob);
             report('completed', blob.size, blob.size, 100, null);
             cleanup();
         } catch (err) {
             if (isCancelled) {
-                report('cancelled', bytesDownloaded, totalSize,
-                       sizeKnown ? Math.round((bytesDownloaded / totalSize) * 100) : 0, null);
+                report('cancelled', bytesDownloaded, totalForUi(), percentNow(), null);
             } else {
-                report('error', bytesDownloaded, totalSize,
-                       sizeKnown ? Math.round((bytesDownloaded / totalSize) * 100) : 0,
+                report('error', bytesDownloaded, totalForUi(), percentNow(),
                        err && err.message ? err.message : String(err));
             }
             cleanup();
