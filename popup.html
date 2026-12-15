@@ -330,6 +330,17 @@
             50%      { opacity: 0.3; }
         }
 
+        .conn-select {
+            background: #2c2c2c;
+            border: 1px solid #3a3a3a;
+            color: #c0c0c0;
+            border-radius: 4px;
+            font-size: 11px;
+            padding: 4px 4px;
+            cursor: pointer;
+        }
+        .conn-select:hover { border-color: #555; color: #fff; }
+
         .footer {
             padding: 6px 10px;
             background: #0a0a0a;
@@ -351,6 +362,14 @@
                 Drive Video Downloader
             </div>
             <div class="controls">
+                <select class="conn-select" id="connSelect" title="Parallel connections per download (more = faster, but too many may be throttled)">
+                    <option value="4">4 conn</option>
+                    <option value="8">8 conn</option>
+                    <option value="16">16 conn</option>
+                    <option value="24">24 conn</option>
+                    <option value="32">32 conn</option>
+                    <option value="48">48 conn</option>
+                </select>
                 <button class="icon-btn" id="clearHistoryBtn" title="Clear captured history (does not stop active downloads)">
                     Clear History
                 </button>

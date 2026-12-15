@@ -10,6 +10,25 @@ document.addEventListener("DOMContentLoaded", () => {
     const reloadBtn        = document.getElementById('reloadBtn');
     const clearHistoryBtn  = document.getElementById('clearHistoryBtn');
     const downloadAlert    = document.getElementById('downloadAlert');
+    const connSelect       = document.getElementById('connSelect');
+
+    chrome.runtime.sendMessage({ type: 'getParallelConnections' }, (resp) => {
+        if (chrome.runtime.lastError || !resp) return;
+        const v = String(resp.value);
+        if (![...connSelect.options].some(o => o.value === v)) {
+            const o = document.createElement('option');
+            o.value = v;
+            o.textContent = v + ' conn';
+            connSelect.appendChild(o);
+        }
+        connSelect.value = v;
+    });
+    connSelect.addEventListener('change', () => {
+        chrome.runtime.sendMessage({ type: 'setParallelConnections', value: connSelect.value }, (resp) => {
+            if (chrome.runtime.lastError) return;
+            setStatus('Parallel connections: ' + connSelect.value + ' (applies to new downloads)', false, 2500);
+        });
+    });
 
     let extensionEnabledCached = false;
     let pollIntervalId = null;
@@ -233,9 +252,14 @@ document.addEventListener("DOMContentLoaded", () => {
 
         const doneStr = formatBytes(prog.completed || 0);
         const totStr  = formatBytes(prog.total || 0);
-        const progressLabel = (!prog.total || prog.total === 0)
+        const sizeLabel = (!prog.total || prog.total === 0)
             ? doneStr + ' / calculating...'
             : doneStr + ' / ' + totStr;
+        const extras = [];
+        if (prog.status === 'downloading' && prog.speed > 0) extras.push(formatBytes(prog.speed) + '/s');
+        if (prog.mode === 'parallel' && prog.connections) extras.push(prog.connections + ' conn');
+        else if (prog.mode === 'single') extras.push('single stream');
+        const progressLabel = sizeLabel + (extras.length ? ' · ' + extras.join(' · ') : '');
 
         const st = prog.status;
         if (st === 'starting') {

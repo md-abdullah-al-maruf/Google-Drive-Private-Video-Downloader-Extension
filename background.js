@@ -7,6 +7,8 @@ const pendingTabs = new Set();
 const attachedTabs = new Set();
 
 const MAX_CONCURRENT_DOWNLOADS = 3;
+const DEFAULT_PARALLEL_CONNECTIONS = 16;
+let parallelConnections = DEFAULT_PARALLEL_CONNECTIONS;
 
 const STORAGE_KEY_REQUESTS = 'capturedRequests';
 const STORAGE_KEY_PROGRESS = 'downloadProgress';
@@ -94,8 +96,9 @@ function dedupePersistedRequests() {
     }
 }
 
-chrome.storage.local.get(['extensionEnabled'], (result) => {
+chrome.storage.local.get(['extensionEnabled', 'parallelConnections'], (result) => {
     extensionEnabled = result.extensionEnabled || false;
+    if (result.parallelConnections > 0) parallelConnections = result.parallelConnections;
     loadPersistedState();
 });
 
@@ -128,6 +131,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             sendResponse({ success: true });
         }
         return true;
+    }
+
+    if (message.type === "setParallelConnections") {
+        const n = parseInt(message.value, 10);
+        if (n > 0 && n <= 64) {
+            parallelConnections = n;
+            chrome.storage.local.set({ parallelConnections: n });
+        }
+        sendResponse({ success: true, value: parallelConnections });
+        return;
+    }
+
+    if (message.type === "getParallelConnections") {
+        sendResponse({ value: parallelConnections });
+        return;
     }
 
     if (message.type === "getRequests") {
@@ -179,7 +197,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         chrome.scripting.executeScript({
             target: { tabId: req.tabId },
             func: chunkedDownloadFn,
-            args: [req.lastItagUrl, req.videoTitle, requestId]
+            args: [req.lastItagUrl, req.videoTitle, requestId, {
+                connections: parallelConnections,
+                knownSize: req.contentLength || 0
+            }]
         }).catch(err => {
             const p = downloadProgress[requestId] || {};
             p.status = 'error';
@@ -256,6 +277,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         if (typeof message.total     === 'number') downloadProgress[rid].total     = message.total;
         if (typeof message.percent   === 'number') downloadProgress[rid].percent   = message.percent;
         if (message.error !== undefined)            downloadProgress[rid].error     = message.error;
+        if (typeof message.speed === 'number')       downloadProgress[rid].speed     = message.speed;
+        if (message.mode !== undefined)              downloadProgress[rid].mode      = message.mode;
+        if (typeof message.connections === 'number') downloadProgress[rid].connections = message.connections;
         downloadProgress[rid].lastUpdated = Date.now();
         persistState();
         return;
@@ -426,6 +450,7 @@ chrome.debugger.onEvent.addListener((debuggeeId, method, params) => {
                     let newUrl = null;
                     let newQuality = null;
                     let newBitrate = null;
+                    let newContentLength = 0;
 
                     try {
                         const data = JSON.parse(result.body);
@@ -449,6 +474,8 @@ chrome.debugger.onEvent.addListener((debuggeeId, method, params) => {
                             if (meta.maxContainerBitrate) {
                                 newBitrate = meta.maxContainerBitrate;
                             }
+                            const cl = parseInt(last.contentLength || meta.contentLength || meta.contentLengthBytes || 0, 10);
+                            if (cl > 0) newContentLength = cl;
                         }
                         if (data.mediaMetadata && data.mediaMetadata.title) {
                             newTitle = data.mediaMetadata.title;
@@ -463,6 +490,7 @@ chrome.debugger.onEvent.addListener((debuggeeId, method, params) => {
                                 oldReq.lastItagUrl = newUrl;
                                 if (newQuality !== null) oldReq.quality = newQuality;
                                 if (newBitrate) oldReq.bitrate = newBitrate;
+                                oldReq.contentLength = newContentLength;
                                 oldReq.videoTitle = newTitle;
                             }
                             delete capturedRequests[requestId];
@@ -505,6 +533,7 @@ chrome.debugger.onEvent.addListener((debuggeeId, method, params) => {
                                     oldReq.lastItagUrl = newUrl;
                                     if (newQuality !== null) oldReq.quality = newQuality;
                                     if (newBitrate) oldReq.bitrate = newBitrate;
+                                oldReq.contentLength = newContentLength;
                                     oldReq.videoTitle = newTitle;
                                 }
                                 delete capturedRequests[requestId];
@@ -526,6 +555,7 @@ chrome.debugger.onEvent.addListener((debuggeeId, method, params) => {
                     if (newUrl) capturedRequests[requestId].lastItagUrl = newUrl;
                     if (newQuality !== null) capturedRequests[requestId].quality = newQuality;
                     if (newBitrate) capturedRequests[requestId].bitrate = newBitrate;
+                    capturedRequests[requestId].contentLength = newContentLength;
                     if (newTitle) capturedRequests[requestId].videoTitle = newTitle;
 
                     persistState();
@@ -535,11 +565,12 @@ chrome.debugger.onEvent.addListener((debuggeeId, method, params) => {
     }
 });
 
-function chunkedDownloadFn(url, videoTitle, requestId) {
-    const CHUNK_SIZE  = 512 * 1024;
-    const CONCURRENCY = 24;
-    const MAX_RETRIES = 4;
-    const MIN_RELIABLE_SIZE = 256 * 1024;
+function chunkedDownloadFn(url, videoTitle, requestId, options) {
+    options = options || {};
+    const CHUNK_SIZE  = Math.max(256 * 1024, options.chunkSize || 1024 * 1024);
+    const CONCURRENCY = Math.max(1, Math.min(64, options.connections || 16));
+    const KNOWN_SIZE  = options.knownSize > 0 ? options.knownSize : 0;
+    const MAX_RETRIES = 6;
     const STREAMING_MAX_RETRIES = 3;
 
     let isPaused    = false;
@@ -561,7 +592,24 @@ function chunkedDownloadFn(url, videoTitle, requestId) {
 
     const safeTitle = sanitizeTitle(videoTitle);
 
+    // ---- speed tracking (sliding window) ----
+    let currentMode = '';
+    let currentConnections = 0;
+    const speedSamples = [];
+    const pushSpeedSample = (bytes) => {
+        const now = Date.now();
+        speedSamples.push({ t: now, b: bytes });
+        while (speedSamples.length > 2 && now - speedSamples[0].t > 5000) speedSamples.shift();
+    };
+    const currentSpeed = () => {
+        if (speedSamples.length < 2) return 0;
+        const a = speedSamples[0], b = speedSamples[speedSamples.length - 1];
+        const dt = (b.t - a.t) / 1000;
+        return dt > 0 ? Math.max(0, Math.round((b.b - a.b) / dt)) : 0;
+    };
+
     const report = (status, completedBytes, totalBytes, percent, error) => {
+        if (status === 'downloading') pushSpeedSample(completedBytes || 0);
         try {
             chrome.runtime.sendMessage({
                 type: 'downloadProgressUpdate',
@@ -570,7 +618,10 @@ function chunkedDownloadFn(url, videoTitle, requestId) {
                 completed: completedBytes,
                 total: totalBytes,
                 percent: percent,
-                error: error
+                error: error,
+                speed: status === 'downloading' ? currentSpeed() : 0,
+                mode: currentMode,
+                connections: currentConnections
             }, () => { void chrome.runtime.lastError; });
         } catch (e) {}
     };
@@ -638,9 +689,7 @@ function chunkedDownloadFn(url, videoTitle, requestId) {
 
     const isUrlExpired = (response) => {
         if (!response) return false;
-        if (response.status === 403) return true;
-        if (response.status === 410) return true;
-        return false;
+        return response.status === 403 || response.status === 410;
     };
 
     const isAbortError = (e) => {
@@ -651,29 +700,54 @@ function chunkedDownloadFn(url, videoTitle, requestId) {
         return msg.includes('abort') || msg.includes('signal is aborted');
     };
 
-    const makeChunkedRequest = async (chunkUrl, start, end) => {
-        const localController = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    const discardBody = (response, controller) => {
+        // Never read a body we don't need: if the server ignored Range this
+        // would silently download the whole file.
+        try { if (response && response.body) response.body.cancel(); } catch (e) {}
+        try { if (controller) controller.abort(); } catch (e) {}
+    };
 
-        const pauseChecker = setInterval(() => {
-            if (isCancelled) {
-                try { localController.abort(); } catch (e) {}
-            }
-        }, 50);
+    const parseTotalFromContentRange = (response) => {
+        const cr = response && response.headers.get('Content-Range');
+        if (!cr) return 0;
+        const m = cr.match(/\/(\d+)\s*$/);
+        return m ? parseInt(m[1], 10) : 0;
+    };
 
+    const getContentLength = (response) => {
+        const cl = response && response.headers.get('Content-Length');
+        const n = cl ? parseInt(cl, 10) : NaN;
+        return isFinite(n) && n >= 0 ? n : -1;
+    };
+
+    const sizeFromUrl = () => {
         try {
-            const response = await fetch(chunkUrl, {
-                credentials: 'include',
-                headers: {
-                    Range: 'bytes=' + start + '-' + end,
-                    'Cache-Control': 'no-cache',
-                    'Pragma': 'no-cache'
-                },
-                signal: localController ? localController.signal : undefined
-            });
-            return { response, controller: localController };
-        } finally {
-            clearInterval(pauseChecker);
-        }
+            const u = new URL(url);
+            const clen = u.searchParams.get('clen');
+            const n = clen ? parseInt(clen, 10) : 0;
+            return n > 0 ? n : 0;
+        } catch (e) { return 0; }
+    };
+
+    const withCacheBuster = (base, tag) =>
+        base + (base.indexOf('?') >= 0 ? '&' : '?') + 'rn=' + tag;
+
+    // Only the Range header is sent: extra headers (Cache-Control, Pragma...)
+    // turn every chunk into a CORS-preflighted request.
+    const rangeFetch = (chunkUrl, start, end) => {
+        const localController = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+        const onCancel = () => { try { localController && localController.abort(); } catch (e) {} };
+        if (abortController) abortController.signal.addEventListener('abort', onCancel);
+        const done = () => {
+            if (abortController) abortController.signal.removeEventListener('abort', onCancel);
+        };
+        return fetch(chunkUrl, {
+            credentials: 'include',
+            cache: 'no-store',
+            headers: { Range: 'bytes=' + start + '-' + end },
+            signal: localController ? localController.signal : undefined
+        }).then(response => ({ response, controller: localController, done }),
+                err => { done(); throw err; });
     };
 
     (async () => {
@@ -689,49 +763,61 @@ function chunkedDownloadFn(url, videoTitle, requestId) {
             let totalSize = 0;
             let rangeSupported = false;
 
+            // 1) Probe with a 1-byte range request.
             try {
-                const probe = await fetch(url, {
-                    credentials: 'include',
-                    headers: { Range: 'bytes=0-0' },
-                    signal: abortController ? abortController.signal : undefined
-                });
+                const { response: probe, controller, done } =
+                    await rangeFetch(withCacheBuster(url, 'probe.' + Date.now()), 0, 0);
+                done();
 
                 if (isUrlExpired(probe)) {
+                    discardBody(probe, controller);
                     report('error', 0, 0, 0, 'Video URL has expired. Reload the Drive tab to recapture a fresh URL.');
                     cleanup();
                     return;
                 }
 
-                if (probe.status === 206 || probe.ok) {
-                    if (probe.status === 206) rangeSupported = true;
-
-                    const cr = probe.headers.get('Content-Range');
-                    if (cr) {
-                        const m = cr.match(/\/(\d+)/);
-                        if (m) {
-                            totalSize = parseInt(m[1], 10);
-                            rangeSupported = true;
-                        }
-                    }
-
-                    if (!totalSize) {
-                        const cl = probe.headers.get('Content-Length');
-                        if (cl) {
-                            const clNum = parseInt(cl, 10);
-                            if (clNum > 1) {
-                                totalSize = clNum;
-                                rangeSupported = false;
-                            }
-                        }
-                    }
+                if (probe.status === 206) {
+                    rangeSupported = true;
+                    // Content-Range is often NOT exposed to cross-origin JS,
+                    // so this may be 0; we fall back to other sources below.
+                    totalSize = parseTotalFromContentRange(probe);
+                    try { await probe.arrayBuffer(); } catch (e) {}
+                } else if (probe.ok) {
+                    // 200 to a Range request: the server ignored Range.
+                    const cl = getContentLength(probe);
+                    if (cl > 1) totalSize = cl;
+                    discardBody(probe, controller);
+                } else {
+                    discardBody(probe, controller);
                 }
-
-                try { await probe.arrayBuffer(); } catch (e) {}
             } catch (probeErr) {
                 if (isCancelled) {
                     report('cancelled', 0, 0, 0, null);
                     cleanup();
                     return;
+                }
+            }
+
+            // 2) Other places the size may be available.
+            if (!totalSize) totalSize = sizeFromUrl();
+            if (!totalSize && KNOWN_SIZE) totalSize = KNOWN_SIZE;
+
+            // 3) Plain GET: Content-Length is CORS-safelisted, read it and abort.
+            if (!totalSize && rangeSupported && !isCancelled) {
+                const ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+                try {
+                    const r = await fetch(withCacheBuster(url, 'len.' + Date.now()), {
+                        credentials: 'include',
+                        cache: 'no-store',
+                        signal: ctl ? ctl.signal : undefined
+                    });
+                    if (r.ok) {
+                        const cl = getContentLength(r);
+                        if (cl > 1) totalSize = cl;
+                    }
+                    discardBody(r, ctl);
+                } catch (e) {
+                    discardBody(null, ctl);
                 }
             }
 
@@ -741,12 +827,14 @@ function chunkedDownloadFn(url, videoTitle, requestId) {
                 return;
             }
 
-            if (!totalSize || totalSize < MIN_RELIABLE_SIZE || !rangeSupported) {
-                await streamingDownload();
-                return;
+            if (rangeSupported) {
+                // Parallel download. If the size is still unknown, workers keep
+                // pulling chunks until the server reports the end of the file.
+                const result = await chunkedDownload(totalSize);
+                if (result !== 'rangeIgnored') return;
             }
 
-            await chunkedDownload(totalSize);
+            await streamingDownload();
         } catch (err) {
             if (isCancelled) {
                 report('cancelled', 0, 0, 0, null);
@@ -758,6 +846,8 @@ function chunkedDownloadFn(url, videoTitle, requestId) {
     })();
 
     async function streamingDownload() {
+        currentMode = 'single';
+        currentConnections = 1;
         let lastErr = null;
 
         for (let attempt = 1; attempt <= STREAMING_MAX_RETRIES; attempt++) {
@@ -806,6 +896,7 @@ function chunkedDownloadFn(url, videoTitle, requestId) {
             const reader = response.body ? response.body.getReader() : null;
             const chunks = [];
             let received = 0;
+            let lastReportTime = 0;
 
             if (!reader) {
                 try {
@@ -846,10 +937,14 @@ function chunkedDownloadFn(url, videoTitle, requestId) {
                     chunks.push(value);
                     received += value.byteLength;
 
-                    const percent = contentLength > 0
-                        ? Math.min(100, Math.round((received / contentLength) * 100))
-                        : 0;
-                    report('downloading', received, contentLength, percent, null);
+                    const now = Date.now();
+                    if (now - lastReportTime > 250) {
+                        lastReportTime = now;
+                        const percent = contentLength > 0
+                            ? Math.min(100, Math.round((received / contentLength) * 100))
+                            : 0;
+                        report('downloading', received, contentLength, percent, null);
+                    }
                 }
 
                 const blob = new Blob(chunks, { type: 'video/mp4' });
@@ -862,20 +957,6 @@ function chunkedDownloadFn(url, videoTitle, requestId) {
                     report('cancelled', received, contentLength, 0, null);
                     cleanup();
                     return;
-                }
-                if (isPaused) {
-                    await waitIfPaused();
-                    if (isCancelled) {
-                        report('cancelled', received, contentLength, 0, null);
-                        cleanup();
-                        return;
-                    }
-                    report('downloading', received, contentLength,
-                           contentLength > 0 ? Math.round((received / contentLength) * 100) : 0, null);
-                    continue;
-                }
-                if (isAbortError(e) && !isCancelled) {
-                    continue;
                 }
                 lastErr = e;
                 if (attempt < STREAMING_MAX_RETRIES) {
@@ -899,195 +980,209 @@ function chunkedDownloadFn(url, videoTitle, requestId) {
         cleanup();
     }
 
+    // Returns 'rangeIgnored' if the caller should fall back to streaming.
     async function chunkedDownload(totalSize) {
-        const ranges = [];
-        for (let start = 0; start < totalSize; start += CHUNK_SIZE) {
-            const end = Math.min(start + CHUNK_SIZE - 1, totalSize - 1);
-            ranges.push({ start: start, end: end });
-        }
+        const sizeKnown = totalSize > 0;
+        // Index of the first chunk past the end of the file.
+        let endIndex = sizeKnown ? Math.ceil(totalSize / CHUNK_SIZE) : Infinity;
 
+        currentMode = 'parallel';
+        currentConnections = sizeKnown ? Math.min(CONCURRENCY, endIndex) : CONCURRENCY;
         report('downloading', 0, totalSize, 0, null);
 
-        const chunks = new Array(ranges.length);
+        const chunks = [];
         let nextIndex = 0;
         let bytesDownloaded = 0;
         let lastReportTime = 0;
+        let rangeIgnored = false;
+        let fatalError = null;
 
-        async function worker() {
-            while (true) {
-                if (isCancelled) return;
+        const reportProgress = (force) => {
+            const now = Date.now();
+            if (!force && now - lastReportTime < 250) return;
+            lastReportTime = now;
+            const percent = sizeKnown
+                ? Math.min(100, Math.round((bytesDownloaded / totalSize) * 100)) : 0;
+            report('downloading', bytesDownloaded, sizeKnown ? totalSize : 0, percent, null);
+        };
 
+        const backoff = async (ms) => {
+            const steps = Math.max(1, Math.floor(ms / 50));
+            for (let i = 0; i < steps; i++) {
+                if (isCancelled || fatalError || rangeIgnored) return;
+                await sleep(50);
+            }
+        };
+
+        async function fetchChunk(index) {
+            const start = index * CHUNK_SIZE;
+            const end = sizeKnown
+                ? Math.min(start + CHUNK_SIZE - 1, totalSize - 1)
+                : start + CHUNK_SIZE - 1;
+            const expected = end - start + 1;
+
+            for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+                if (isCancelled || fatalError || rangeIgnored) return;
+                if (index >= endIndex) return;
                 if (isPaused) {
                     await waitIfPaused();
                     if (isCancelled) return;
                 }
 
-                const index = nextIndex++;
-                if (index >= ranges.length) return;
+                let response = null, controller = null;
+                try {
+                    const r = await rangeFetch(
+                        withCacheBuster(url, index + '.' + attempt + '.' + Date.now()), start, end);
+                    response = r.response;
+                    controller = r.controller;
 
-                const { start, end } = ranges[index];
-                let chunkComplete = false;
-                let rangeIgnored = false;
-
-                for (let attempt = 1; attempt <= MAX_RETRIES && !chunkComplete; attempt++) {
-                    if (isCancelled) return;
-                    if (isPaused) {
-                        await waitIfPaused();
-                        if (isCancelled) return;
+                    if (response.status === 416) {
+                        // Requested past the end of the file (unknown-size mode).
+                        discardBody(response, controller);
+                        r.done();
+                        if (!sizeKnown) endIndex = Math.min(endIndex, index);
+                        return;
+                    }
+                    if (isUrlExpired(response)) {
+                        discardBody(response, controller);
+                        r.done();
+                        fatalError = new Error('Video URL has expired. Reload the Drive tab to recapture a fresh URL.');
+                        return;
+                    }
+                    if (response.status === 200) {
+                        discardBody(response, controller);
+                        r.done();
+                        rangeIgnored = true;
+                        return;
+                    }
+                    if (response.status !== 206) {
+                        const st = response.status;
+                        discardBody(response, controller);
+                        r.done();
+                        // Throttled / server busy: back off harder.
+                        const wait = (st === 429 || st === 503) ? 1000 * attempt : 300 * attempt;
+                        if (attempt < MAX_RETRIES) { await backoff(wait); continue; }
+                        throw new Error('Chunk ' + (index + 1) + ' failed: HTTP ' + st);
                     }
 
-                    let response = null;
-                    try {
-                        const chunkUrl = url + (url.indexOf('?') >= 0 ? '&' : '?') +
-                            'rn=' + index + '.' + attempt + '.' + Date.now();
-
-                        const result = await makeChunkedRequest(chunkUrl, start, end);
-                        response = result.response;
-
-                        if (response.status === 200 && response.headers.get('Content-Range')) {
-                            rangeIgnored = true;
-                            break;
+                    const declared = getContentLength(response);
+                    if (!sizeKnown) {
+                        const t = parseTotalFromContentRange(response);
+                        if (t > 0) {
+                            endIndex = Math.min(endIndex, Math.ceil(t / CHUNK_SIZE));
                         }
-                        if (response.ok || response.status === 206) {
-                            if (isUrlExpired(response)) {
-                                report('error', bytesDownloaded, totalSize,
-                                       Math.round((bytesDownloaded / totalSize) * 100),
-                                       'Video URL has expired. Reload the Drive tab to recapture a fresh URL.');
-                                cleanup();
-                                return;
-                            }
-                        } else {
-                            if (isUrlExpired(response)) {
-                                report('error', bytesDownloaded, totalSize,
-                                       Math.round((bytesDownloaded / totalSize) * 100),
-                                       'Video URL has expired. Reload the Drive tab to recapture a fresh URL.');
-                                cleanup();
-                                return;
-                            }
-                            response = null;
-                        }
-                    } catch (e) {
-                        if (isCancelled) return;
-                        if (isPaused) {
-                            await waitIfPaused();
-                            if (isCancelled) return;
-                            attempt--;
-                            continue;
-                        }
-                        if (isAbortError(e) && !isCancelled) {
-                            attempt--;
-                            continue;
-                        }
-                        response = null;
-                    }
-
-                    if (rangeIgnored) break;
-
-                    if (!response) {
-                        if (attempt < MAX_RETRIES) {
-                            const waitMs = 200 * attempt;
-                            const steps = Math.max(1, Math.floor(waitMs / 50));
-                            for (let i = 0; i < steps; i++) {
-                                if (isCancelled) return;
-                                if (isPaused) break;
-                                await sleep(50);
-                            }
-                            continue;
-                        }
-                        throw new Error('Chunk ' + (index + 1) + ' failed after ' + MAX_RETRIES + ' retries');
                     }
 
                     let data;
                     try {
                         data = await response.arrayBuffer();
-                    } catch (e) {
-                        if (isCancelled) return;
-                        if (isPaused) {
-                            await waitIfPaused();
-                            if (isCancelled) return;
-                            attempt--;
-                            continue;
-                        }
-                        if (isAbortError(e) && !isCancelled) {
-                            attempt--;
-                            continue;
-                        }
-                        if (attempt < MAX_RETRIES) {
-                            const waitMs = 200 * attempt;
-                            const steps = Math.max(1, Math.floor(waitMs / 50));
-                            for (let i = 0; i < steps; i++) {
-                                if (isCancelled) return;
-                                await sleep(50);
-                            }
-                            continue;
-                        }
-                        throw e;
+                    } finally {
+                        r.done();
                     }
-
                     if (isCancelled) return;
 
-                    const expected = end - start + 1;
+                    if (declared >= 0 && data.byteLength !== declared) {
+                        throw new Error('truncated chunk');
+                    }
+                    if (data.byteLength > expected) {
+                        data = data.slice(0, expected);
+                    }
+                    if (!sizeKnown && data.byteLength === 0) {
+                        endIndex = Math.min(endIndex, index);
+                        return;
+                    }
                     if (data.byteLength < expected) {
-                        if (attempt < MAX_RETRIES) {
-                            await sleep(200 * attempt);
-                            continue;
+                        if (sizeKnown) {
+                            throw new Error('Chunk ' + (index + 1) + ' short read: ' + data.byteLength + '/' + expected);
                         }
-                        throw new Error('Chunk ' + (index + 1) + ' short read: ' + data.byteLength + '/' + expected);
+                        // Unknown size: a complete-but-short chunk is the last one.
+                        endIndex = Math.min(endIndex, index + 1);
                     }
-                    chunks[index] = (data.byteLength > expected) ? data.slice(0, expected) : data;
-                    bytesDownloaded += chunks[index].byteLength;
-                    chunkComplete = true;
 
-                    const now = Date.now();
-                    if (now - lastReportTime > 100 || bytesDownloaded >= totalSize) {
-                        lastReportTime = now;
-                        const percent = Math.min(100, Math.round((bytesDownloaded / totalSize) * 100));
-                        report('downloading', bytesDownloaded, totalSize, percent, null);
+                    chunks[index] = data;
+                    bytesDownloaded += data.byteLength;
+                    reportProgress(false);
+                    return;
+                } catch (e) {
+                    if (isCancelled) return;
+                    if (isPaused) {
+                        await waitIfPaused();
+                        if (isCancelled) return;
+                        attempt--;
+                        continue;
                     }
+                    if (attempt < MAX_RETRIES) {
+                        await backoff(300 * attempt);
+                        continue;
+                    }
+                    throw (e && e.message && e.message.indexOf('Chunk ') === 0)
+                        ? e
+                        : new Error('Chunk ' + (index + 1) + ' failed after ' + MAX_RETRIES + ' retries' +
+                                    (e && e.message ? ' (' + e.message + ')' : ''));
                 }
+            }
+        }
 
-                if (isCancelled) return;
-                if (rangeIgnored) {
-                    throw new Error('Server ignored Range header. Cannot safely download in chunks. Try again or use a different video.');
+        async function worker() {
+            while (true) {
+                if (isCancelled || fatalError || rangeIgnored) return;
+                if (isPaused) {
+                    await waitIfPaused();
+                    if (isCancelled) return;
                 }
-                if (!chunkComplete) {
-                    throw new Error('Chunk ' + (index + 1) + ' failed after ' + MAX_RETRIES + ' retries');
+                const index = nextIndex++;
+                if (index >= endIndex) return;
+                try {
+                    await fetchChunk(index);
+                } catch (e) {
+                    if (!fatalError) fatalError = e;
+                    return;
                 }
             }
         }
 
         try {
             await Promise.all(
-                Array.from(
-                    { length: Math.min(CONCURRENCY, ranges.length) },
-                    () => worker()
-                )
+                Array.from({ length: currentConnections }, () => worker())
             );
 
             if (isCancelled) {
                 report('cancelled', bytesDownloaded, totalSize,
-                       Math.round((bytesDownloaded / totalSize) * 100), null);
+                       sizeKnown ? Math.round((bytesDownloaded / totalSize) * 100) : 0, null);
                 cleanup();
                 return;
             }
 
-            const blob = new Blob(chunks, { type: 'video/mp4' });
-            if (blob.size !== totalSize) {
+            if (rangeIgnored && bytesDownloaded === 0) {
+                // Nothing written yet: retry as a single stream.
+                return 'rangeIgnored';
+            }
+            if (rangeIgnored) {
+                throw new Error('Server stopped honouring Range requests. Please try again.');
+            }
+            if (fatalError) throw fatalError;
+
+            const count = isFinite(endIndex) ? endIndex : chunks.length;
+            for (let i = 0; i < count; i++) {
+                if (!chunks[i]) throw new Error('Missing chunk ' + (i + 1));
+            }
+            const blob = new Blob(chunks.slice(0, count), { type: 'video/mp4' });
+            if (sizeKnown && blob.size !== totalSize) {
                 throw new Error('Final size mismatch: ' + blob.size + '/' + totalSize);
             }
 
             triggerDownload(blob);
             report('completed', blob.size, blob.size, 100, null);
+            cleanup();
         } catch (err) {
             if (isCancelled) {
                 report('cancelled', bytesDownloaded, totalSize,
-                       Math.round((bytesDownloaded / totalSize) * 100), null);
+                       sizeKnown ? Math.round((bytesDownloaded / totalSize) * 100) : 0, null);
             } else {
                 report('error', bytesDownloaded, totalSize,
-                       Math.round((bytesDownloaded / totalSize) * 100),
+                       sizeKnown ? Math.round((bytesDownloaded / totalSize) * 100) : 0,
                        err && err.message ? err.message : String(err));
             }
-        } finally {
             cleanup();
         }
     }
